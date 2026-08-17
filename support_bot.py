@@ -48,6 +48,7 @@ import os
 import json
 import html
 import logging
+import requests
 from datetime import datetime
 from dotenv import load_dotenv
 
@@ -88,6 +89,14 @@ if SOURCE_GROUP_ID:
 DATA_DIR = os.getenv("DATA_DIR", os.path.dirname(os.path.abspath(__file__)))
 os.makedirs(DATA_DIR, exist_ok=True)
 DATA_FILE = os.path.join(DATA_DIR, "data.json")
+
+# --- GitHub Gist orqali ma'lumotlarni DOIMIY saqlash (Volume o'rniga) ---
+# Ikkalasi ham to'ldirilsa, ma'lumotlar har o'zgarishda GitHub Gist'ga
+# yoziladi va bot qayta ishga tushganda o'sha yerdan tiklanadi.
+# Bo'sh qoldirilsa, bot oldingidek faqat mahalliy faylda ishlaydi.
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
+GITHUB_GIST_ID = os.getenv("GITHUB_GIST_ID", "")
+GIST_FILENAME = "data.json"
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -138,6 +147,51 @@ def chunk_buttons(labels, per_row=2):
 # ------------------------------------------------------------------
 # 2) MA'LUMOTLARNI SAQLASH (JSON FAYL)
 # ------------------------------------------------------------------
+def gist_headers():
+    return {"Authorization": f"token {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
+
+
+def gist_pull():
+    """GitHub Gist'dan eng so'nggi ma'lumotni o'qiydi. Sozlanmagan/xato bo'lsa None."""
+    if not (GITHUB_TOKEN and GITHUB_GIST_ID):
+        return None
+    try:
+        r = requests.get(
+            f"https://api.github.com/gists/{GITHUB_GIST_ID}",
+            headers=gist_headers(), timeout=10,
+        )
+        r.raise_for_status()
+        content = r.json()["files"][GIST_FILENAME]["content"]
+        return json.loads(content)
+    except Exception as e:
+        logger.error(f"Gist'dan o'qishda xatolik: {e}")
+        return None
+
+
+def gist_push(data: dict):
+    """Ma'lumotni GitHub Gist'ga yozadi (doimiy saqlash uchun)."""
+    if not (GITHUB_TOKEN and GITHUB_GIST_ID):
+        return
+    try:
+        payload = {"files": {GIST_FILENAME: {"content": json.dumps(data, ensure_ascii=False, indent=2)}}}
+        r = requests.patch(
+            f"https://api.github.com/gists/{GITHUB_GIST_ID}",
+            headers=gist_headers(), json=payload, timeout=10,
+        )
+        r.raise_for_status()
+    except Exception as e:
+        logger.error(f"Gist'ga yozishda xatolik: {e}")
+
+
+def seed_from_gist_if_needed():
+    """Bot ishga tushganda, agar Gist sozlangan bo'lsa, eng so'nggi nusxani tiklaydi."""
+    remote = gist_pull()
+    if remote is not None:
+        with open(DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(remote, f, ensure_ascii=False, indent=2)
+        logger.info("✅ Ma'lumotlar GitHub Gist'dan tiklandi.")
+
+
 def load_data() -> dict:
     if not os.path.exists(DATA_FILE):
         return {
@@ -158,6 +212,7 @@ def load_data() -> dict:
 def save_data(data: dict):
     with open(DATA_FILE, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
+    gist_push(data)  # sozlangan bo'lsa, GitHub Gist'ga ham nusxa saqlanadi
 
 
 def add_category(name: str) -> str:
@@ -1198,6 +1253,8 @@ def main():
         raise SystemExit("❌ BOT_TOKEN kiritilmagan!")
     if not ADMIN_IDS:
         logger.warning("⚠️  ADMIN_IDS bo'sh! Hech kim admin sifatida ishlay olmaydi.")
+
+    seed_from_gist_if_needed()
 
     app = ApplicationBuilder().token(BOT_TOKEN).build()
 
